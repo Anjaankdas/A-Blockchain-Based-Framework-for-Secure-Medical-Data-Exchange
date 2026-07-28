@@ -1,1 +1,212 @@
 
+import express from "express";
+import cors from "cors";
+import dotenv from "dotenv";
+import path from "path";
+import { fileURLToPath } from "url";
+import { PinataSDK } from "pinata";
+
+dotenv.config();
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+
+const app = express();
+
+app.use((req, res, next) => {
+  console.log(req.method, req.url);
+  next();
+});
+app.use(cors());
+app.use(express.json({ limit: "2mb" }));
+
+// index.html lives in <repo-root>/public, one level above /server
+app.use(express.static(path.join(__dirname, "..", "public")));
+
+const PORT = process.env.PORT || 3000;
+const GATEWAY_DOMAIN = process.env.PINATA_GATEWAY;
+const DEFAULT_AI_BASE = (process.env.AI_MODEL_BASE_URL || "").trim();
+
+if (!process.env.PINATA_JWT || !GATEWAY_DOMAIN) {
+  console.warn("Missing PINATA_JWT or PINATA_GATEWAY in .env");
+}
+if (!DEFAULT_AI_BASE) {
+  console.warn("AI_MODEL_BASE_URL not set in .env - the UI must provide the AI endpoint in Settings");
+}
+
+const pinata = new PinataSDK({
+  pinataJwt: process.env.PINATA_JWT,
+  pinataGateway: GATEWAY_DOMAIN,
+});
+
+// -----------------------------------------------------------------------------
+// Encrypted envelope helpers (canonical key order must match the frontend)
+// -----------------------------------------------------------------------------
+
+function canonicalEnvelopeObject(envelope) {
+  return {
+    version: envelope.version,
+    algo: envelope.algo,
+    kdf: envelope.kdf,
+    iterations: envelope.iterations,
+    salt: envelope.salt,
+    iv: envelope.iv,
+    ciphertext: envelope.ciphertext,
+  };
+}
+
+// -----------------------------------------------------------------------------
+// AI model proxy
+//
+// The AI model runs locally next to its local database and is exposed to the
+// internet with ngrok. The browser cannot call the ngrok URL directly in a
+// reliable way (CORS + ngrok browser interstitial), so this server proxies the
+// requests and adds the "ngrok-skip-browser-warning" header.
+//
+// The base URL comes from .env (AI_MODEL_BASE_URL) or can be overridden per
+// request by the UI with the ?base= query parameter.
+// -----------------------------------------------------------------------------
+
+function resolveAiBase(req) {
+  const raw = (req.query.base || DEFAULT_AI_BASE || "").toString().trim();
+  if (!raw) {
+    const err = new Error("AI model endpoint is not configured. Set AI_MODEL_BASE_URL in .env or fill it in the UI settings.");
+    err.status = 400;
+    throw err;
+  }
+  if (!/^https?:\/\//i.test(raw)) {
+    const err = new Error("AI model endpoint must start with http:// or https://");
+    err.status = 400;
+    throw err;
+  }
+  return raw.replace(/\/+$/, "");
+}
+
+async function fetchFromAiModel(baseUrl, apiPath) {
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 12000);
+
+  try {
+    const response = await fetch(`${baseUrl}${apiPath}`, {
+      headers: {
+        accept: "application/json",
+        // ngrok free tier shows an HTML warning page unless this header is set
+        "ngrok-skip-browser-warning": "true",
+      },
+      signal: controller.signal,
+    });
+
+    const text = await response.text();
+
+    let data;
+    try {
+      data = JSON.parse(text);
+    } catch {
+      const err = new Error("AI model did not return JSON. Check that the ngrok URL points to the AI model API.");
+      err.status = 502;
+      throw err;
+    }
+
+    if (!response.ok) {
+      const err = new Error(data.error || `AI model responded with status ${response.status}`);
+      err.status = 502;
+      throw err;
+    }
+
+    return data;
+  } catch (error) {
+    if (error.name === "AbortError") {
+      const err = new Error("AI model request timed out. Is the model server and ngrok tunnel running?");
+      err.status = 504;
+      throw err;
+    }
+    throw error;
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
+function sendAiError(res, error) {
+  const status = error.status || 502;
+  return res.status(status).json({ error: error.message || "AI model request failed" });
+}
+
+// -----------------------------------------------------------------------------
+// Routes
+// -----------------------------------------------------------------------------
+
+app.get("/api/health", (_req, res) => {
+  res.json({
+    ok: true,
+    gatewayDomain: GATEWAY_DOMAIN || "",
+    aiModelBaseUrl: DEFAULT_AI_BASE || "",
+  });
+});
+
+// Health check against the AI model (through ngrok)
+app.get("/api/ai/health", async (req, res) => {
+  try {
+    const base = resolveAiBase(req);
+    const data = await fetchFromAiModel(base, "/api/health");
+    return res.json({ ok: true, baseUrl: base, model: data });
+  } catch (error) {
+    return sendAiError(res, error);
+  }
+});
+
+// List every report available in the AI model's local database
+app.get("/api/ai/records", async (req, res) => {
+  try {
+    const base = resolveAiBase(req);
+    const data = await fetchFromAiModel(base, "/api/records");
+    return res.json(data);
+  } catch (error) {
+    return sendAiError(res, error);
+  }
+});
+
+// Latest report for one patient ID
+app.get("/api/ai/records/:patientId", async (req, res) => {
+  try {
+    const base = resolveAiBase(req);
+    const patientId = encodeURIComponent(req.params.patientId);
+    const data = await fetchFromAiModel(base, `/api/records/${patientId}`);
+    return res.json(data);
+  } catch (error) {
+    return sendAiError(res, error);
+  }
+});
+
+// Pin the encrypted envelope to IPFS through Pinata
+app.post("/api/upload-encrypted-record", async (req, res) => {
+  try {
+    const { envelope, fileName } = req.body;
+
+    if (!envelope || !envelope.ciphertext || !envelope.iv || !envelope.salt) {
+      return res.status(400).json({ error: "A complete encrypted envelope is required" });
+    }
+
+    const payload = canonicalEnvelopeObject(envelope);
+    const safeName = typeof fileName === "string" && fileName.trim()
+      ? fileName.trim()
+      : `encrypted-record-${Date.now()}.json`;
+
+    const upload = await pinata.upload.public
+      .json(payload)
+      .name(safeName)
+      .keyvalues({ kind: "encrypted-medical-record", source: "ai-model" });
+
+    return res.json({
+      cid: upload.cid,
+      recordRef: `ipfs://${upload.cid}`,
+      gatewayUrl: `https://${GATEWAY_DOMAIN}/ipfs/${upload.cid}`,
+    });
+  } catch (error) {
+    return res.status(500).json({ error: error.message || "Upload failed" });
+  }
+});
+
+app.listen(PORT, () => {
+  console.log(`Server running at http://localhost:${PORT}`);
+  console.log(`AI model endpoint: ${DEFAULT_AI_BASE || "(not set - configure in UI settings)"}`);
+});
